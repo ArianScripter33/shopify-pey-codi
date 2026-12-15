@@ -1,0 +1,11 @@
+.venv/
+cdk.out/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+specs/formal/reconciliacion/states/
+*.pyc
+*.pyo
+*.egg-info/
+.DS_Store

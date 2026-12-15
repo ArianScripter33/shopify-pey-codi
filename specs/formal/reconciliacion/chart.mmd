@@ -1,0 +1,136 @@
+stateDiagram-v2
+    direction TB
+
+    %% Maquina de estados verificada formalmente en TLA+/TLC (ReconciliacionCodi.tla)
+    %% 6,964,613 estados generados | 377,178 estados distintos | Profundidad 14 | 0 errores
+
+    state "1. Ciclo de Vida de Order (PK=MERCHANT#shop#ORDER#id, SK=META)" as OrderFSM {
+        Ord_PENDING_PAYMENT: PENDING_PAYMENT
+        Ord_CODI_ISSUED: CODI_ISSUED
+        Ord_PARTIALLY_PAID: PARTIALLY_PAID
+        Ord_PAID: PAID
+        Ord_NEEDS_REVIEW: NEEDS_REVIEW
+        Ord_CANCELLED: CANCELLED
+        Ord_EXPIRED: EXPIRED
+
+        [*] --> Ord_PENDING_PAYMENT : Init (version=1, paid=0)
+
+        Ord_PENDING_PAYMENT --> Ord_CODI_ISSUED : ReserveAttempt
+        Ord_CODI_ISSUED --> Ord_CODI_ISSUED : ReserveAttempt (previo reemplazable)
+
+        Ord_PENDING_PAYMENT --> Ord_PARTIALLY_PAID : ApplyVerifiedPayment (newPaid < ExpectedAmount, effReview=NONE)
+        Ord_CODI_ISSUED --> Ord_PARTIALLY_PAID : ApplyVerifiedPayment (newPaid < ExpectedAmount, effReview=NONE)
+        Ord_PARTIALLY_PAID --> Ord_PARTIALLY_PAID : ReserveAttempt / ApplyVerifiedPayment (newPaid < ExpectedAmount)
+
+        Ord_PENDING_PAYMENT --> Ord_PAID : ApplyVerifiedPayment (newPaid >= ExpectedAmount, effReview=NONE)
+        Ord_CODI_ISSUED --> Ord_PAID : ApplyVerifiedPayment (newPaid >= ExpectedAmount, effReview=NONE)
+        Ord_PARTIALLY_PAID --> Ord_PAID : ApplyVerifiedPayment (newPaid >= ExpectedAmount, effReview=NONE)
+
+        Ord_PENDING_PAYMENT --> Ord_CANCELLED : CancelOrder (orders/cancelled)
+        Ord_CODI_ISSUED --> Ord_CANCELLED : CancelOrder (orders/cancelled)
+        Ord_PARTIALLY_PAID --> Ord_CANCELLED : CancelOrder (orders/cancelled)
+
+        Ord_PENDING_PAYMENT --> Ord_EXPIRED : ExpireUnpaidOrder (paid=0, activeAttempt=EXPIRED)
+        Ord_CODI_ISSUED --> Ord_EXPIRED : ExpireUnpaidOrder (paid=0, activeAttempt=EXPIRED)
+
+        Ord_PENDING_PAYMENT --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (effReview != NONE)
+        Ord_CODI_ISSUED --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (effReview != NONE)
+        Ord_PARTIALLY_PAID --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (effReview != NONE)
+        Ord_PAID --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (OVERPAYMENT o BANK_ACCOUNT_MISMATCH)
+        Ord_CANCELLED --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+        Ord_EXPIRED --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+        Ord_NEEDS_REVIEW --> Ord_NEEDS_REVIEW : ApplyVerifiedPayment (aislado; sin PENDING_SYNC)
+    }
+
+    state "2. Ciclo de Vida de Attempt (SK=ATTEMPT#id, SingleActiveAttempt)" as AttemptFSM {
+        Att_UNALLOCATED: UNALLOCATED
+        Att_RESERVED: RESERVED (activo)
+        Att_IN_FLIGHT: IN_FLIGHT (activo)
+        Att_AWAITING_PAYMENT: AWAITING_PAYMENT (activo, GSI2 OPEN)
+        Att_OUTCOME_UNKNOWN: OUTCOME_UNKNOWN (activo, GSI2 OPEN)
+        Att_FAILED_PRE_SEND: FAILED_PRE_SEND (reemplazable)
+        Att_SUPERSEDED: SUPERSEDED (reemplazable)
+        Att_EXPIRED: EXPIRED (reemplazable)
+        Att_PAID: PAID (reemplazable)
+
+        [*] --> Att_UNALLOCATED : Init
+
+        Att_UNALLOCATED --> Att_RESERVED : ReserveAttempt (TransactWriteItems)
+        Att_RESERVED --> Att_IN_FLIGHT : StartInFlight
+
+        Att_IN_FLIGHT --> Att_AWAITING_PAYMENT : PeyAckAwaiting
+        Att_IN_FLIGHT --> Att_OUTCOME_UNKNOWN : PeyTimeoutUnknown (bloquea ReserveAttempt)
+        Att_IN_FLIGHT --> Att_FAILED_PRE_SEND : PeyFailPreSend (habilita fallback QR)
+
+        Att_RESERVED --> Att_SUPERSEDED : SupersedeAttempt
+        Att_AWAITING_PAYMENT --> Att_SUPERSEDED : SupersedeAttempt
+
+        Att_RESERVED --> Att_EXPIRED : ExpireAttempt
+        Att_IN_FLIGHT --> Att_EXPIRED : ExpireAttempt
+        Att_AWAITING_PAYMENT --> Att_EXPIRED : ExpireAttempt
+        Att_OUTCOME_UNKNOWN --> Att_EXPIRED : ExpireAttempt
+
+        Att_RESERVED --> Att_PAID : ApplyVerifiedPayment (no tardio, no parcial multiple)
+        Att_IN_FLIGHT --> Att_PAID : ApplyVerifiedPayment (carrera out-of-order)
+        Att_AWAITING_PAYMENT --> Att_PAID : ApplyVerifiedPayment (liquidado o sobrepago)
+        Att_OUTCOME_UNKNOWN --> Att_PAID : ApplyVerifiedPayment (recuperado por webhook/poll/bulk)
+        Att_AWAITING_PAYMENT --> Att_AWAITING_PAYMENT : ApplyVerifiedPayment (isMultiple /\ newPaid < ExpectedAmount)
+
+        Att_RESERVED --> Att_EXPIRED : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+        Att_IN_FLIGHT --> Att_EXPIRED : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+        Att_AWAITING_PAYMENT --> Att_EXPIRED : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+        Att_OUTCOME_UNKNOWN --> Att_EXPIRED : ApplyVerifiedPayment (LATE_PAYMENT_AFTER_EXPIRY)
+    }
+
+    state "3. Outbox RECONCILE#SHOPIFY_SYNC (MarkPaidOnlyWhenFullyPaid)" as SyncOutboxFSM {
+        Sync_NOT_READY: NOT_READY (shopifyMarkedPaid=FALSE)
+        Sync_PENDING_SYNC: PENDING_SYNC (GSI2 SHOPIFY_SYNC)
+        Sync_SYNCING: SYNCING (lease worker, version claim)
+        Sync_SYNC_FAILED: SYNC_FAILED (GSI2 reintento)
+        Sync_SYNCED: SYNCED (shopifyMarkedPaid=TRUE)
+
+        [*] --> Sync_NOT_READY : Init
+
+        Sync_NOT_READY --> Sync_PENDING_SYNC : ApplyVerifiedPayment (Order -> PAID, ~shopifyMarkedPaid)
+        Sync_PENDING_SYNC --> Sync_SYNCING : ClaimShopifySync (syncAttempts < MaxSyncAttempts)
+        Sync_SYNC_FAILED --> Sync_SYNCING : ClaimShopifySync (syncAttempts < MaxSyncAttempts)
+        Sync_SYNCING --> Sync_SYNCING : ClaimShopifySync (robo de lease expirado)
+
+        Sync_SYNCING --> Sync_SYNCED : InvokeShopifyMarkPaidOk + CommitShopifySyncSuccess (M1 #s=PAID & #v=claimed)
+        Sync_SYNCING --> Sync_SYNC_FAILED : InvokeShopifyMarkPaidFail + CommitShopifySyncFail (M1 #s=PAID & #v=claimed)
+
+        Sync_PENDING_SYNC --> Sync_NOT_READY : ApplyVerifiedPayment (M1 guarda -> NEEDS_REVIEW)
+        Sync_SYNCING --> Sync_NOT_READY : ApplyVerifiedPayment (M1 guarda -> NEEDS_REVIEW)
+        Sync_SYNC_FAILED --> Sync_NOT_READY : ApplyVerifiedPayment (M1 guarda -> NEEDS_REVIEW)
+
+        Sync_SYNCED --> Sync_SYNCED : ApplyVerifiedPayment (sobrepago post-sync -> Order NEEDS_REVIEW, conserva SYNCED)
+    }
+
+    state "4. TTL Adaptativo Restock y Aislamiento PEY_TX#" as RestockAndLedgerFSM {
+        state "Restock Inventario (NoRestockAfterPayment)" as RestockSub {
+            Restock_NONE: NONE
+            Restock_PENDING_RESTOCK: PENDING_RESTOCK (Order EXPIRED & paid=0)
+            Restock_RESTOCKED: RESTOCKED (orderCancel restock=True)
+            Restock_RESTOCK_FAILED: RESTOCK_FAILED
+
+            [*] --> Restock_NONE : Init
+            Restock_NONE --> Restock_PENDING_RESTOCK : ExpireUnpaidOrder (paid=0)
+            Restock_PENDING_RESTOCK --> Restock_RESTOCKED : InvokeShopifyOrderCancel + CommitShopifyRestock (M1 paid=0)
+            Restock_PENDING_RESTOCK --> Restock_RESTOCK_FAILED : InvokeShopifyOrderCancel + CommitShopifyRestock (M1 paid=0)
+            Restock_RESTOCK_FAILED --> Restock_RESTOCKED : CommitShopifyRestock (M1 paid=0)
+            Restock_PENDING_RESTOCK --> Restock_NONE : ApplyVerifiedPayment (M1 pago tardio -> NEEDS_REVIEW)
+            Restock_RESTOCKED --> Restock_RESTOCKED : ApplyVerifiedPayment (pago tardio post-restock, conserva RESTOCKED)
+        }
+
+        state "Ledger PEY_TX#tx_id (NoDoubleCredit & ExceptionsIsolated)" as LedgerSub {
+            Tx_ABSENT: NO_REGISTRADA (present=FALSE)
+            Tx_APPLIED: APPLIED (principal acreditado 1 vez)
+            Tx_IN_REVIEW: IN_REVIEW (excepcion aislada -> Order NEEDS_REVIEW)
+
+            [*] --> Tx_ABSENT : Init
+            Tx_ABSENT --> Tx_APPLIED : ApplyVerifiedPayment (Put attribute_not_exists(PK), effReview=NONE)
+            Tx_ABSENT --> Tx_IN_REVIEW : ApplyVerifiedPayment (Put attribute_not_exists(PK), effReview!=NONE)
+            Tx_APPLIED --> Tx_APPLIED : Reintento webhook/poll/bulk rechazado (sin doble credito)
+            Tx_IN_REVIEW --> Tx_IN_REVIEW : Reintento webhook/poll/bulk rechazado (excepcion aislada)
+        }
+    }

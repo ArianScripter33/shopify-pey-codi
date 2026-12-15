@@ -1,0 +1,24 @@
+api_version = "2026-04"
+
+[[extensions]]
+type = "ui_extension"
+name = "CoDi Pago Directo (Pey)"
+handle = "codi-thank-you"
+
+[[extensions.targeting]]
+module = "./src/ThankYouCodi.jsx"
+target = "purchase.thank-you.block.render"
+
+[[extensions.targeting]]
+module = "./src/ThankYouCodi.jsx"
+target = "customer-account.order-status.block.render"
+
+[extensions.capabilities]
+network_access = true
+
+[extensions.settings]
+[[extensions.settings.fields]]
+key = "connector_api_base_url"
+type = "single_line_text_field"
+name = "Connector API Base URL"
+description = "URL base del conector HTTP API v2 (sin barra final)"
