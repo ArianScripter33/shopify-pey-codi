@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import json
 import os
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -42,6 +46,8 @@ def synthetic_secrets() -> dict[str, str]:
     return {
         "shopify_webhook_secret": "synthetic-shopify-hmac-secret-test",
         "shopify_admin_token": "synthetic-shopify-admin-token-test",
+        "shopify_app_client_id": "synthetic-shopify-client-id-test",
+        "shopify_app_client_secret": "synthetic-shopify-client-secret-test",
         "pey_api_key": "synthetic-pey-api-key-test",
         "pey_webhook_secret": "whsec_" + base64.b64encode(raw_whsec_bytes).decode("ascii"),
     }
@@ -202,6 +208,52 @@ def make_attempt(
         created_at="2026-12-14T00:00:00Z",
         updated_at="2026-12-14T00:00:00Z",
     )
+
+
+def sign_shopify_session_token(
+    *,
+    client_secret: str,
+    client_id: str,
+    shop_domain: str,
+    sub: str | None = None,
+    order_id: str | None = None,
+    iss: str | None = None,
+    dest: str | None = None,
+    exp: int | None = None,
+    nbf: int | None = None,
+    iat: int | None = None,
+    alg: str = "HS256",
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    """Mint a signed HS256 Shopify UI Extension session token JWT for offline tests."""
+    now = int(time.time())
+    header = {"alg": alg, "typ": "JWT"}
+    payload: dict[str, Any] = {
+        "iss": iss if iss is not None else f"https://{shop_domain}/admin",
+        "dest": dest if dest is not None else f"https://{shop_domain}",
+        "aud": client_id,
+        "iat": iat if iat is not None else now,
+        "nbf": nbf if nbf is not None else now,
+        "exp": exp if exp is not None else now + 60,
+    }
+    if sub is not None:
+        payload["sub"] = sub
+    if order_id is not None:
+        payload["order_id"] = order_id
+    if extra_claims:
+        payload.update(extra_claims)
+
+    def _b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    h_b64 = _b64u(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64u(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(
+        client_secret.encode("utf-8"),
+        f"{h_b64}.{p_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    return f"{h_b64}.{p_b64}.{_b64u(sig)}"
 
 
 def clear_aws_env_vars_for_cdk() -> dict[str, str | None]:

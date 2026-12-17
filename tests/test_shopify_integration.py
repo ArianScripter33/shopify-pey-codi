@@ -31,7 +31,7 @@ from shopify_codi.services.checkout_service import CheckoutService
 from shopify_codi.services.receipt_notifier import HttpWebhookReceiptNotifier
 from shopify_codi.shopify.graphql_client import ShopifyAdminGraphQLClient
 from shopify_codi.storage.dynamo_repo import DynamoRepository
-from tests.conftest import make_attempt, make_order
+from tests.conftest import make_attempt, make_order, sign_shopify_session_token
 from tests.test_pey_reconciliation import sign_pey_webhook
 
 
@@ -96,6 +96,8 @@ def _make_deps(
         shopify_client=shopify_client,
         shopify_webhook_secret=synthetic_secrets["shopify_webhook_secret"],
         pey_webhook_secret=synthetic_secrets["pey_webhook_secret"],
+        shopify_app_client_id=synthetic_secrets["shopify_app_client_id"],
+        shopify_app_client_secret=synthetic_secrets["shopify_app_client_secret"],
         now_epoch_fn=lambda: resolved_epoch,
     )
 
@@ -1476,12 +1478,21 @@ def test_cnbv_mtu_soft_advisory_band_non_blocking_and_zero_disable(
         pey_transport=httpx.MockTransport(pey_handler),
     )
 
+    valid_by_order_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain="tienda-demo.myshopify.com",
+        sub="gid://shopify/Order/7320",
+    )
     for get_event in (
         _apigw_event(method="GET", path="/checkout/session/tok_7320"),
         _apigw_event(
             method="GET",
             path="/checkout/session/by-order/7320",
-            headers={"x-shopify-shop-domain": "tienda-demo.myshopify.com"},
+            headers={
+                "x-shopify-shop-domain": "tienda-demo.myshopify.com",
+                "Authorization": f"Bearer {valid_by_order_jwt}",
+            },
         ),
         _apigw_event(method="GET", path="/checkout/session/tok_7320/status"),
     ):
@@ -2327,6 +2338,244 @@ def test_adaptive_hold_ttl_triggers_sooner_webview_restock_without_cancelling_pr
     assert repo.get_order("tienda-demo.myshopify.com", "7425").status == OrderStatus.PARTIALLY_PAID  # type: ignore[union-attr]
     assert repo.get_order("tienda-demo.myshopify.com", "7426").status == OrderStatus.NEEDS_REVIEW  # type: ignore[union-attr]
 
+
+def test_by_order_lookup_requires_verified_shopify_session_token(
+    repo: DynamoRepository,
+    settings: Settings,
+    synthetic_secrets: dict[str, str],
+) -> None:
+    now_epoch = 1_770_000_000
+    shop_domain = "tienda-demo.myshopify.com"
+    order_id = "5001001"
+    repo.create_order(
+        make_order(
+            shop_domain=shop_domain,
+            shopify_order_id=order_id,
+            order_token="tok_secret_5001001",
+            expected_amount_centavos=42000,
+        )
+    )
+    deps = _make_deps(
+        repo=repo,
+        settings=settings,
+        synthetic_secrets=synthetic_secrets,
+        now_epoch=now_epoch,
+    )
+
+    def _by_order_event(headers: dict[str, str], *, query_shop: str = shop_domain) -> dict[str, Any]:
+        return {
+            "version": "2.0",
+            "requestContext": {
+                "http": {"method": "GET", "path": f"/checkout/session/by-order/{order_id}"}
+            },
+            "rawPath": f"/checkout/session/by-order/{order_id}",
+            "pathParameters": {"shopify_order_id": order_id},
+            "queryStringParameters": {"shop_domain": query_shop},
+            "headers": headers,
+        }
+
+    # 1. Missing Authorization header -> 401 and never exposes order_token.
+    resp_missing = checkout_session_handler(_by_order_event({}), None, deps=deps)
+    assert resp_missing["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_missing["body"])
+
+    # 2. Non-Bearer / malformed JWT / alg=none -> 401.
+    for bad_header in (
+        "Basic dXNlcjpwYXNz",
+        "Bearer not-a-jwt",
+        "Bearer "
+        + sign_shopify_session_token(
+            client_secret=synthetic_secrets["shopify_app_client_secret"],
+            client_id=synthetic_secrets["shopify_app_client_id"],
+            shop_domain=shop_domain,
+            sub=order_id,
+            exp=now_epoch + 60,
+            nbf=now_epoch,
+            alg="none",
+        ),
+    ):
+        resp_bad = checkout_session_handler(
+            _by_order_event({"Authorization": bad_header}), None, deps=deps
+        )
+        assert resp_bad["statusCode"] == 401
+        assert "order_token" not in json.loads(resp_bad["body"])
+
+    # 3. Invalid signature -> 401.
+    wrong_sig_jwt = sign_shopify_session_token(
+        client_secret="wrong-shopify-client-secret",
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    resp_wrong_sig = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {wrong_sig_jwt}"}), None, deps=deps
+    )
+    assert resp_wrong_sig["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_wrong_sig["body"])
+
+    # 4. Expired JWT (beyond 30s clock skew) -> 401.
+    expired_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch - 31,
+        nbf=now_epoch - 120,
+    )
+    resp_expired = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {expired_jwt}"}), None, deps=deps
+    )
+    assert resp_expired["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_expired["body"])
+
+    # 5. Not-yet-valid JWT (nbf beyond 30s clock skew) -> 401.
+    future_nbf_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 120,
+        nbf=now_epoch + 31,
+    )
+    resp_nbf = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {future_nbf_jwt}"}), None, deps=deps
+    )
+    assert resp_nbf["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_nbf["body"])
+
+    # 6. Wrong aud (different Shopify app client ID) -> 401.
+    wrong_aud_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id="other-app-client-id",
+        shop_domain=shop_domain,
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    resp_aud = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {wrong_aud_jwt}"}), None, deps=deps
+    )
+    assert resp_aud["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_aud["body"])
+
+    # 7. Mismatched shop_domain in dest or iss -> 403.
+    wrong_shop_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain="otra-tienda.myshopify.com",
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    resp_wrong_shop = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {wrong_shop_jwt}"}), None, deps=deps
+    )
+    assert resp_wrong_shop["statusCode"] == 403
+    assert "order_token" not in json.loads(resp_wrong_shop["body"])
+
+    evil_shop = "evil-shop.myshopify.com"
+    wrong_iss_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        iss=f"https://{evil_shop}/admin",
+        dest=f"https://{shop_domain}",
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    resp_wrong_iss = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {wrong_iss_jwt}"}), None, deps=deps
+    )
+    assert resp_wrong_iss["statusCode"] == 403
+    assert "order_token" not in json.loads(resp_wrong_iss["body"])
+
+    # 8. Mismatched order ID or customer-only sub without order claim -> 403.
+    customer_issuer_host = "shopify.com"
+    for unbound_token in (
+        sign_shopify_session_token(
+            client_secret=synthetic_secrets["shopify_app_client_secret"],
+            client_id=synthetic_secrets["shopify_app_client_id"],
+            shop_domain=shop_domain,
+            sub="gid://shopify/Order/9999999",
+            exp=now_epoch + 60,
+            nbf=now_epoch,
+        ),
+        sign_shopify_session_token(
+            client_secret=synthetic_secrets["shopify_app_client_secret"],
+            client_id=synthetic_secrets["shopify_app_client_id"],
+            shop_domain=shop_domain,
+            iss=f"https://{customer_issuer_host}/123456/account",
+            sub="gid://shopify/Customer/42",
+            exp=now_epoch + 60,
+            nbf=now_epoch,
+        ),
+        sign_shopify_session_token(
+            client_secret=synthetic_secrets["shopify_app_client_secret"],
+            client_id=synthetic_secrets["shopify_app_client_id"],
+            shop_domain=shop_domain,
+            iss=f"https://{customer_issuer_host}/123456/account",
+            sub="gid://shopify/Customer/42",
+            order_id="gid://shopify/Order/9999999",
+            exp=now_epoch + 60,
+            nbf=now_epoch,
+        ),
+    ):
+        resp_order_mismatch = checkout_session_handler(
+            _by_order_event({"Authorization": f"Bearer {unbound_token}"}), None, deps=deps
+        )
+        assert resp_order_mismatch["statusCode"] == 403
+        assert "order_token" not in json.loads(resp_order_mismatch["body"])
+
+    # 9. Valid signed Shopify session token (with trailing slash in dest and within 30s clock skew) -> 200.
+    valid_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        dest=f"https://{shop_domain}/",
+        sub=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch - 15,  # within 30s skew
+        nbf=now_epoch + 15,  # within 30s skew
+    )
+    resp_ok = checkout_session_handler(
+        _by_order_event({"authorization": f"Bearer {valid_jwt}"}), None, deps=deps
+    )
+    assert resp_ok["statusCode"] == 200
+    body_ok = json.loads(resp_ok["body"])
+    assert body_ok["order_token"] == "tok_secret_5001001"
+    assert body_ok["shopify_order_id"] == order_id
+
+    # 10. Valid customer-account session token with shopify.com issuer + matching order_id claim -> 200.
+    customer_acct_jwt = sign_shopify_session_token(
+        client_secret=synthetic_secrets["shopify_app_client_secret"],
+        client_id=synthetic_secrets["shopify_app_client_id"],
+        shop_domain=shop_domain,
+        iss=f"https://{customer_issuer_host}/123456/account",
+        dest=f"https://{shop_domain}",
+        sub="gid://shopify/Customer/42",
+        order_id=f"gid://shopify/Order/{order_id}",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    resp_cust_ok = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {customer_acct_jwt}"}), None, deps=deps
+    )
+    assert resp_cust_ok["statusCode"] == 200
+    assert json.loads(resp_cust_ok["body"])["order_token"] == "tok_secret_5001001"
+
+    # 11. Unconfigured app client secret fails closed with 401.
+    unconfigured_deps = HandlerDependencies(
+        settings=settings,
+        repo=repo,
+        now_epoch_fn=lambda: now_epoch,
+    )
+    resp_unconf = checkout_session_handler(
+        _by_order_event({"Authorization": f"Bearer {valid_jwt}"}), None, deps=unconfigured_deps
+    )
+    assert resp_unconf["statusCode"] == 401
+    assert "order_token" not in json.loads(resp_unconf["body"])
 
 def test_fallback_order_tokens_are_random_and_reject_offline_sha256_forgeries(
     repo: DynamoRepository,

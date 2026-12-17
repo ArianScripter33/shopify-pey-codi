@@ -60,6 +60,9 @@ class Settings(BaseModel):
     pey_webhook_secret_arn: str = Field(default="")
     shopify_webhook_secret_arn: str = Field(default="")
     shopify_admin_token_secret_arn: str = Field(default="")
+    shopify_app_client_id: str = Field(default="")
+    shopify_app_client_secret_arn: str = Field(default="")
+    session_token_clock_skew_seconds: int = Field(default=30, ge=0)
 
     pey_api_timeout_seconds: float = Field(default=8.0, gt=0)
     shopify_api_timeout_seconds: float = Field(default=8.0, gt=0)
@@ -138,6 +141,11 @@ class Settings(BaseModel):
             pey_webhook_secret_arn=source.get("PEY_WEBHOOK_SECRET_ARN", ""),
             shopify_webhook_secret_arn=source.get("SHOPIFY_WEBHOOK_SECRET_ARN", ""),
             shopify_admin_token_secret_arn=source.get("SHOPIFY_ADMIN_TOKEN_SECRET_ARN", ""),
+            shopify_app_client_id=source.get("SHOPIFY_APP_CLIENT_ID", "").strip(),
+            shopify_app_client_secret_arn=source.get("SHOPIFY_APP_CLIENT_SECRET_ARN", ""),
+            session_token_clock_skew_seconds=_parse_int(
+                source.get("SESSION_TOKEN_CLOCK_SKEW_SECONDS"), default=30
+            ),
             pey_api_timeout_seconds=_parse_float(
                 source.get("PEY_API_TIMEOUT_SECONDS"), default=8.0
             ),
