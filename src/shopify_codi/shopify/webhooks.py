@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import secrets
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -122,9 +123,8 @@ def extract_shopify_headers(headers: Mapping[str, str]) -> tuple[str, str, str]:
     return shop_domain, topic, webhook_id
 
 
-def _deterministic_order_token(shop_domain: str, entity_id: str, prefix: str = "tok") -> str:
-    digest = hashlib.sha256(f"{shop_domain}:{entity_id}".encode()).hexdigest()[:24]
-    return f"{prefix}_{digest}"
+def _random_order_token(prefix: str = "tok") -> str:
+    return f"{prefix}_{secrets.token_hex(16)}"
 
 
 def _extract_note_attr(payload: Mapping[str, Any], key: str) -> str | None:
@@ -264,7 +264,7 @@ def parse_orders_create(payload: Mapping[str, Any], shop_domain: str) -> ParsedO
     order_token = (
         cleaned_token
         or cleaned_checkout_token
-        or _deterministic_order_token(shop_domain, shopify_order_id)
+        or _random_order_token()
     )
 
     order_flow = str(
@@ -321,9 +321,7 @@ def parse_draft_orders_create(
     order_name = redact_phone(str(payload.get("name") or f"#D{draft_id}").strip())
     raw_token = payload.get("token")
     cleaned_token = raw_token.strip() if isinstance(raw_token, str) else ""
-    order_token = cleaned_token or _deterministic_order_token(
-        shop_domain, shopify_order_id, prefix="dtok"
-    )
+    order_token = cleaned_token or _random_order_token(prefix="dtok")
 
     return ParsedDraftOrderCreate(
         shop_domain=shop_domain,
