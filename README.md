@@ -2,7 +2,7 @@
 
 Entregable autónomo **V3.1** (infraestructura *multitenant* V2, pase regulatorio **Banxico Circular 2/2025** y **CNBV MTU**, optimizaciones algorítmicas de alto ROI y motor determinista de sensibilidad económica) para el **Shopify Bounty del Hackatón México 2026** (`MXN 60,000` en efectivo más 12 meses gratuitos del plan MAX de Pey, sujeto a evaluación y reglas en `pey.build/prizes` y `hackatonmexico.com/reglas` §§15.2–15.11). Integra un conector *serverless* en AWS entre **Shopify Custom App (despliegue autoalojado por comercio)** y **Pey OpenAPI `v2026-10-20`**, endurecido tras la auditoría externa de falsación de 53 páginas ([`DR_FALSACION_SHOPIFY_CODI.pdf`](docs/deep_research/DR_FALSACION_SHOPIFY_CODI.pdf), 147 fuentes primarias), junto con el simulador sintético *Simula* (`arXiv:2603.29791`), el motor determinista `Decimal` de sensibilidad (`simula.sensitivity`), la comparativa V1 → V2 → V3 ([`docs/COMPARATIVA_ARQUITECTURA_Y_SENSIBILIDAD.md`](docs/COMPARATIVA_ARQUITECTURA_Y_SENSIBILIDAD.md)) y el esquema de telemetría de 8 bloques.
 
-> **Aislamiento *clean-room* y postura de cumplimiento:** El 100% del código, IaC, extensión UI, pruebas y documentación reside exclusivamente dentro de `work/shopify_codi_bounty/`. No existen importaciones de `tavi.*` ni código copiado de TAVI o terceros para la lógica central. **No** se despliega a cuentas AWS reales, **no** se ejecutan pagos con dinero real, **no** se realizan llamadas de red a Shopify o Pey en vivo y **no** se incluyen secretos reales. Por las restricciones vigentes de Shopify (Cláusula 2.3.18 y Requisito App Store 1.1.2), V2 se delimita honestamente a **despliegue autoalojado por comercio** (sin distribución en la App Store ni acceso a Shopify Payments Partner); véase [`docs/CUMPLIMIENTO_SHOPIFY_Y_PEY.md`](docs/CUMPLIMIENTO_SHOPIFY_Y_PEY.md).
+> **Aislamiento *clean-room* y postura de cumplimiento:** El 100% del código, IaC, extensión UI, pruebas y documentación reside exclusivamente dentro de este repositorio independiente (`shopify-pey-codi/`, desarrollado en aislamiento clean-room respecto a TAVI). No existen importaciones de `tavi.*` ni código copiado de TAVI o terceros para la lógica central. **No** se despliega a cuentas AWS reales, **no** se ejecutan pagos con dinero real, **no** se realizan llamadas de red a Shopify o Pey en vivo y **no** se incluyen secretos reales. Por las restricciones vigentes de Shopify (Cláusula 2.3.18 y Requisito App Store 1.1.2), V2 se delimita honestamente a **despliegue autoalojado por comercio** (sin distribución en la App Store ni acceso a Shopify Payments Partner); véase [`docs/CUMPLIMIENTO_SHOPIFY_Y_PEY.md`](docs/CUMPLIMIENTO_SHOPIFY_Y_PEY.md).
 
 ---
 
@@ -128,7 +128,7 @@ El cliente [`src/shopify_codi/pey/client.py`](src/shopify_codi/pey/client.py), e
   - `webhook_reliability_rate = 77.55%`, `poll_recovery_count = 11`, `cap_exceedance_count = 0`, `mtu_advisory_count = 0`
   - Latencia por canal: `PN` (`settled_n=12`, `P50=8.5s`, `P75=11.2s`, `P90=12.9s`, `P95=13.0s`), `QR` (`settled_n=37`, `P50=13.0s`, `P75=29.0s`, `P90=34.4s`, `P95=37.8s`).
 - **Motor de sensibilidad `Decimal` (`simula.sensitivity`, `--seed 20261214 --format table`):**
-  - **Superficie 1 (TCO):** Factura AWS baja `-98.15%` (`MXN 34.02` -> `MXN 0.63/tienda/mes` a `100` ord × `50` tiendas); V3 ahorra `MXN 10.00` a `MXN 1,000.13/tienda/mes` en TCO total vs V2 según volumen.
+  - **Superficie 1 (TCO):** En despliegue compartido (`50` tiendas × `100` órdenes/mes), la factura AWS baja `-98.15%` (`MXN 34.02` -> `MXN 0.63/tienda/mes`); en `1` tienda aislada la factura AWS baja `-17.8%`, donde V1 mantiene menor TCO total bajo `<= 1,000` órdenes/mes por amortización de plataforma, y V3 domina desde `>= 10` tiendas (o `>= 5,000` órdenes/mes) ahorrando `MXN 10.00` a `MXN 1,000.13/tienda/mes` vs V2 según volumen bajo tasas de excepción modeladas.
   - **Superficie 2 (`d*`, `5` tickets × `4` márgenes × `7` PSPs):** Frente a Conekta SPEI Promo (`MXN 8.12`, `M=0.40`), `d*` cae de `4.82%` (`MXN 350`) a `1.89%` (`MXN 886`), `0.67%` (`MXN 2,500`), **`0.17%`** (`MXN 10,000`) y **`0.07%`** (`MXN 25,000`), justificando la modulación `effective_kappa` en V3.
   - **Superficie 3 (Ráfagas `moto`):** Reducción de hasta **`72.48%`** de llamadas `GET` (`Burst=50`, `Drop%=25%`) y **`422`** llamadas ahorradas (`71.40%` en `Burst=200`, `Drop%=25%`) con `0` créditos dobles en `16/16` celdas.
   - **Superficie 4 (Estrés de falla `PN`):** El breaker de dos niveles preserva hasta **`+MXN 35,536.32`** vs `StaticMobilePN` al `60%` de falla (`+MXN 11,647.68` vs `AlwaysQR`), con sensibilidad conservadora explícita al `15%` (`-MXN 3,418.56` vs `StaticMobilePN`, aún `+MXN 29,631.52` sobre `AlwaysQR`). Véase [`docs/COMPARATIVA_ARQUITECTURA_Y_SENSIBILIDAD.md`](docs/COMPARATIVA_ARQUITECTURA_Y_SENSIBILIDAD.md).
@@ -167,7 +167,7 @@ El detalle completo de licencias, sesgos y campos del piloto de 8 bloques reside
 ## 7. Estructura del repositorio y verificación offline reproducible
 
 ```text
-work/shopify_codi_bounty/
+shopify-pey-codi/
 ├── README.md
 ├── PROCEDENCIA.md
 ├── pyproject.toml
@@ -217,7 +217,7 @@ work/shopify_codi_bounty/
 
 ### Comandos de verificación offline
 
-Ejecutar desde `/Users/arianstoned/Developer/TAVI/work/shopify_codi_bounty` *(nota: el entorno local `.venv` corre sobre Python 3.11 conforme a `pyproject.toml`, mientras que `infra/stack.py` sintetiza offline las funciones Lambda CDK con `Runtime.PYTHON_3_13` y `Architecture.ARM_64`)*:
+Ejecutar desde la raíz del repositorio clonado (`shopify-pey-codi/`) *(nota: el entorno local `.venv` corre sobre Python 3.11 conforme a `pyproject.toml`, mientras que `infra/stack.py` sintetiza offline las funciones Lambda CDK con `Runtime.PYTHON_3_13` y `Architecture.ARM_64`)*:
 
 ```bash
 # 1. Crear entorno local Python 3.11 e instalar dependencias
