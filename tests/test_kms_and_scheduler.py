@@ -33,7 +33,7 @@ from shopify_codi.services.scheduler_client import EventBridgeSchedulerClient
 from shopify_codi.shopify.graphql_client import ShopifyAdminGraphQLClient
 from shopify_codi.storage.dynamo_repo import DynamoRepository
 from shopify_codi.storage.kms_envelope import KmsEnvelopeProvider
-from tests.conftest import TEST_REGION, make_order
+from tests.conftest import TEST_REGION, make_order, sign_shopify_session_token
 from tests.test_pey_reconciliation import sign_pey_webhook
 from tests.test_shopify_integration import sign_shopify_hmac
 
@@ -141,6 +141,8 @@ def test_multitenant_handler_routing_for_shopify_checkout_pey_webhook_and_reconc
         pey_webhook_secret=tenant_pey_whsec,
         shopify_webhook_secret="shopify-whsec-cafe-norte",
         shopify_admin_token="shopify-admin-cafe-norte",
+        shopify_app_client_id="client-id-cafe-norte",
+        shopify_app_client_secret="client-secret-cafe-norte",
         pey_bank_account_id="acct_cafe_norte",
         spei_clabe="012180009876543210",
     )
@@ -257,13 +259,36 @@ def test_multitenant_handler_routing_for_shopify_checkout_pey_webhook_and_reconc
     assert ok_resp["statusCode"] == 200
 
     # 3. Lookup via GET /checkout/session/by-order/{shopify_order_id}?shop_domain=...
-    by_order_resp = checkout_session_handler(
+    # Unauthenticated lookup is rejected with 401.
+    unauth_by_order_resp = checkout_session_handler(
         {
             "requestContext": {"http": {"method": "GET", "path": "/checkout/session/by-order/6101"}},
             "rawPath": "/checkout/session/by-order/6101",
             "pathParameters": {"shopify_order_id": "6101"},
             "queryStringParameters": {"shop_domain": tenant_shop},
             "headers": {},
+        },
+        None,
+        deps=deps,
+    )
+    assert unauth_by_order_resp["statusCode"] == 401
+    assert "order_token" not in json.loads(unauth_by_order_resp["body"])
+
+    mt_session_jwt = sign_shopify_session_token(
+        client_secret=tenant_secrets.shopify_app_client_secret,
+        client_id=tenant_secrets.shopify_app_client_id,
+        shop_domain=tenant_shop,
+        sub="gid://shopify/Order/6101",
+        exp=now_epoch + 60,
+        nbf=now_epoch,
+    )
+    by_order_resp = checkout_session_handler(
+        {
+            "requestContext": {"http": {"method": "GET", "path": "/checkout/session/by-order/6101"}},
+            "rawPath": "/checkout/session/by-order/6101",
+            "pathParameters": {"shopify_order_id": "6101"},
+            "queryStringParameters": {"shop_domain": tenant_shop},
+            "headers": {"Authorization": f"Bearer {mt_session_jwt}"},
         },
         None,
         deps=deps,

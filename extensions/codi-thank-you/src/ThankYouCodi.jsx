@@ -84,10 +84,25 @@ function ThankYouCodi() {
       }
 
       if (!loaded && shopifyOrderId && shopDomain) {
+        const shopifyApi = globalThis?.shopify || {};
+        if (typeof shopifyApi.sessionToken?.get !== 'function') {
+          setErrorMsg('No se pudo verificar la sesion de Shopify para consultar este pedido.');
+          return null;
+        }
+        const token = await shopifyApi.sessionToken.get();
+        if (!token) {
+          setErrorMsg('No se pudo obtener el token de sesion de Shopify para consultar este pedido.');
+          return null;
+        }
         const url = `${apiBaseUrl}/checkout/session/by-order/${encodeURIComponent(shopifyOrderId)}?shop_domain=${encodeURIComponent(shopDomain)}`;
-        const res = await fetch(url);
+        const res = await fetch(url, {
+          headers: {Authorization: 'Bearer ' + token},
+        });
         if (res.ok) {
           loaded = await res.json();
+        } else if (res.status === 401 || res.status === 403) {
+          setErrorMsg('Sesion de Shopify no autorizada para consultar este pedido.');
+          return null;
         }
       }
 

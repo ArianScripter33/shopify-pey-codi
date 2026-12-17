@@ -36,6 +36,9 @@ def test_thank_you_extension_jsx_uses_s_qr_code_by_order_and_no_forbidden_patter
     # Required V2/V3 functional elements: Banxico Circular 2/2025 + CNBV MTU advisory.
     assert "<s-qr-code" in jsx
     assert "/checkout/session/by-order/" in jsx
+    assert "sessionToken" in jsx
+    assert "sessionToken.get()" in jsx
+    assert "Authorization: 'Bearer ' + token" in jsx
     assert "/checkout/session/" in jsx
     assert "/issue" in jsx
     assert "formatMxn(" in jsx

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -15,8 +16,10 @@ from pydantic import ValidationError as PydanticValidationError
 from shopify_codi.config import Settings
 from shopify_codi.domain.exceptions import (
     DuplicateIdempotencyError,
+    InvalidSessionTokenError,
     InvalidWebhookSignatureError,
     PeyApiError,
+    SessionTokenForbiddenError,
     ShopifyApiError,
     StateConflictError,
     ValidationError,
@@ -37,6 +40,7 @@ from shopify_codi.services.scheduler_client import (
     ReconcileSchedulerProtocol,
 )
 from shopify_codi.shopify.graphql_client import ShopifyAdminGraphQLClient
+from shopify_codi.shopify.session_token import verify_shopify_session_token
 from shopify_codi.shopify.webhooks import extract_raw_body_and_headers
 from shopify_codi.storage.dynamo_repo import DynamoRepository
 from shopify_codi.storage.kms_envelope import KmsEnvelopeProvider
@@ -116,6 +120,8 @@ class HandlerDependencies:
     reconciliation_service: ReconciliationService | None = None
     shopify_webhook_secret: str | None = None
     pey_webhook_secret: str | None = None
+    shopify_app_client_id: str | None = None
+    shopify_app_client_secret: str | None = None
     kms_provider: KmsEnvelopeProvider | None = None
     scheduler_client: ReconcileSchedulerProtocol | None = None
     receipt_notifier: ReceiptNotifierProtocol | None = None
@@ -211,6 +217,7 @@ def _build_runtime_deps(
     need_shopify_client: bool = False,
     need_shopify_webhook_secret: bool = False,
     need_pey_webhook_secret: bool = False,
+    need_shopify_session_secret: bool = False,
     need_scheduler: bool = False,
     invoked_function_arn: str = "",
 ) -> HandlerDependencies:
@@ -266,6 +273,15 @@ def _build_runtime_deps(
         if (need_pey_webhook_secret and settings.pey_webhook_secret_arn and kms_provider is None)
         else None
     )
+    shopify_session_secret = (
+        _fetch_secret(settings.shopify_app_client_secret_arn, settings.aws_region)
+        if (
+            need_shopify_session_secret
+            and settings.shopify_app_client_secret_arn
+            and kms_provider is None
+        )
+        else None
+    )
 
     return HandlerDependencies(
         settings=settings,
@@ -274,6 +290,8 @@ def _build_runtime_deps(
         shopify_client=shopify_client,
         shopify_webhook_secret=shopify_wh_secret,
         pey_webhook_secret=pey_wh_secret,
+        shopify_app_client_id=settings.shopify_app_client_id or None,
+        shopify_app_client_secret=shopify_session_secret,
         kms_provider=kms_provider,
         scheduler_client=scheduler_client,
     )
@@ -487,12 +505,13 @@ def checkout_session_handler(
     """Lambda entrypoint for GET session / by-order, POST issue, and GET status endpoints."""
     del context
     method, path = _extract_method_and_path(event)
+    by_order_id = _extract_by_order_id(event, path)
     resolved = deps or _build_runtime_deps(
         need_pey_client=(method == "POST"),
+        need_shopify_session_secret=(by_order_id is not None and method == "GET"),
         need_scheduler=(method == "POST"),
     )
 
-    by_order_id = _extract_by_order_id(event, path)
     if by_order_id is not None:
         if method != "GET":
             return _error_response(
@@ -511,11 +530,45 @@ def checkout_session_handler(
                 422, "validation_error", "Missing shop_domain query parameter or header"
             )
 
-        settings_override: Settings | None = None
-        if resolved.kms_provider is not None and resolved.checkout_service is None:
+        secrets: MerchantSecrets | None = None
+        if resolved.kms_provider is not None:
             secrets = resolved.kms_provider.get_merchant_secrets_cached(resolved.repo, shop_domain)
-            if secrets is not None:
-                settings_override = _tenant_settings_from_secrets(resolved.settings, secrets)
+
+        client_id = (
+            resolved.shopify_app_client_id
+            or (secrets.shopify_app_client_id if secrets is not None else "")
+            or resolved.settings.shopify_app_client_id
+            or ""
+        )
+        client_secret = (
+            resolved.shopify_app_client_secret
+            or (secrets.shopify_app_client_secret if secrets is not None else "")
+            or ""
+        )
+        now_epoch = resolved.now_epoch_fn() if resolved.now_epoch_fn is not None else int(time.time())
+
+        try:
+            verify_shopify_session_token(
+                authorization_header=headers.get("authorization"),
+                client_secret=client_secret,
+                client_id=client_id,
+                expected_shop_domain=shop_domain,
+                expected_order_id=by_order_id,
+                now_epoch=now_epoch,
+                clock_skew_seconds=resolved.settings.session_token_clock_skew_seconds,
+            )
+        except InvalidSessionTokenError as exc:
+            logger.warning("Shopify session token rejected: %s", redact_phone(str(exc)))
+            return _error_response(401, "unauthorized", "Invalid or missing Shopify session token")
+        except SessionTokenForbiddenError as exc:
+            logger.warning("Shopify session token forbidden: %s", redact_phone(str(exc)))
+            return _error_response(
+                403, "forbidden", "Session token does not authorize this shop or order"
+            )
+
+        settings_override: Settings | None = None
+        if resolved.kms_provider is not None and resolved.checkout_service is None and secrets is not None:
+            settings_override = _tenant_settings_from_secrets(resolved.settings, secrets)
         service = resolved.get_checkout_service(settings_override=settings_override)
         session_payload = service.get_session_by_order(shop_domain, by_order_id)
         if session_payload is None:

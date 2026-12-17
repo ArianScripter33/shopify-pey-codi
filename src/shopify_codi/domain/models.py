@@ -388,6 +388,8 @@ class MerchantSecrets(BaseModel):
     pey_webhook_secret: str = Field(default="")
     shopify_webhook_secret: str = Field(default="")
     shopify_admin_token: str = Field(default="")
+    shopify_app_client_id: str = Field(default="")
+    shopify_app_client_secret: str = Field(default="")
     pey_bank_account_id: str | None = None
     allow_test_account_null_id: bool = False
     receipt_webhook_url: str | None = None

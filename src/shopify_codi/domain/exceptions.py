@@ -29,6 +29,14 @@ class InvalidWebhookSignatureError(ShopifyCodiError):
     """Raised when webhook HMAC or Standard Webhooks signature verification fails."""
 
 
+class InvalidSessionTokenError(ShopifyCodiError):
+    """Raised when a Shopify UI Extension session token is missing, malformed, or fails verification."""
+
+
+class SessionTokenForbiddenError(ShopifyCodiError):
+    """Raised when a verified Shopify session token is not authorized for the requested shop or order."""
+
+
 class StateConflictError(ShopifyCodiError):
     """Raised when a conditional transition fails due to invalid state or version."""
 
