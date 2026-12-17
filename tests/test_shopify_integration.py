@@ -2326,3 +2326,322 @@ def test_adaptive_hold_ttl_triggers_sooner_webview_restock_without_cancelling_pr
     assert repo.get_order("tienda-demo.myshopify.com", "7424").status == OrderStatus.PAID  # type: ignore[union-attr]
     assert repo.get_order("tienda-demo.myshopify.com", "7425").status == OrderStatus.PARTIALLY_PAID  # type: ignore[union-attr]
     assert repo.get_order("tienda-demo.myshopify.com", "7426").status == OrderStatus.NEEDS_REVIEW  # type: ignore[union-attr]
+
+
+def test_fallback_order_tokens_are_random_and_reject_offline_sha256_forgeries(
+    repo: DynamoRepository,
+    settings: Settings,
+    synthetic_secrets: dict[str, str],
+) -> None:
+    from shopify_codi.shopify.webhooks import parse_draft_orders_create, parse_orders_create
+
+    def pey_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json={"id": "qr_rand_1", "qrString": "CODI_RAND_QR"})
+
+    deps = _make_deps(
+        repo=repo,
+        settings=settings,
+        synthetic_secrets=synthetic_secrets,
+        pey_transport=httpx.MockTransport(pey_handler),
+    )
+    secret = synthetic_secrets["shopify_webhook_secret"]
+    shop_domain = "tienda.myshopify.com"
+    draft_id = 987654321
+    order_id = 5551234
+
+    draft_payload = {
+        "id": draft_id,
+        "name": f"#D{draft_id}",
+        "currency": "MXN",
+        "total_price": "400.00",
+    }
+    order_payload = {
+        "id": order_id,
+        "name": f"#{order_id}",
+        "currency": "MXN",
+        "financial_status": "pending",
+        "total_price": "350.00",
+    }
+
+    # Repeated parsing of identical tokenless payloads must yield distinct random tokens.
+    parsed_order_a = parse_orders_create(order_payload, shop_domain)
+    parsed_order_b = parse_orders_create(order_payload, shop_domain)
+    assert parsed_order_a.order_token != parsed_order_b.order_token
+    assert parsed_order_a.order_token.startswith("tok_")
+    assert len(parsed_order_a.order_token.removeprefix("tok_")) >= 32
+
+    parsed_draft_a = parse_draft_orders_create(draft_payload, shop_domain)
+    parsed_draft_b = parse_draft_orders_create(draft_payload, shop_domain)
+    assert parsed_draft_a.order_token != parsed_draft_b.order_token
+    assert parsed_draft_a.order_token.startswith("dtok_")
+    assert len(parsed_draft_a.order_token.removeprefix("dtok_")) >= 32
+
+    forged_draft_token = (
+        "dtok_" + hashlib.sha256(f"{shop_domain}:draft_{draft_id}".encode()).hexdigest()[:24]
+    )
+    forged_order_token = (
+        "tok_" + hashlib.sha256(f"{shop_domain}:{order_id}".encode()).hexdigest()[:24]
+    )
+
+    draft_raw = json.dumps(draft_payload).encode("utf-8")
+    draft_resp = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/draft-orders-create",
+            body=draft_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(draft_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "draft_orders/create",
+                "x-shopify-webhook-id": "wh_rand_draft_1",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert draft_resp["statusCode"] == 200
+    draft_token = json.loads(draft_resp["body"])["order_token"]
+    assert draft_token.startswith("dtok_")
+    assert draft_token != forged_draft_token
+
+    order_raw = json.dumps(order_payload).encode("utf-8")
+    order_resp = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/orders-create",
+            body=order_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(order_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "orders/create",
+                "x-shopify-webhook-id": "wh_rand_order_1",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert order_resp["statusCode"] == 200
+    order_token = json.loads(order_resp["body"])["order_token"]
+    assert order_token.startswith("tok_")
+    assert order_token != forged_order_token
+
+    # Offline-computed SHA-256 tokens must all return HTTP 404.
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="GET",
+                path=f"/checkout/session/{forged_draft_token}",
+                path_params={"order_token": forged_draft_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 404
+    )
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="POST",
+                path=f"/checkout/session/{forged_draft_token}/issue",
+                body=json.dumps({"channel_override": "QR"}),
+                path_params={"order_token": forged_draft_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 404
+    )
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="GET",
+                path=f"/checkout/session/{forged_order_token}",
+                path_params={"order_token": forged_order_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 404
+    )
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="POST",
+                path=f"/checkout/session/{forged_order_token}/issue",
+                body=json.dumps({"channel_override": "QR"}),
+                path_params={"order_token": forged_order_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 404
+    )
+
+    # Real generated tokens remain accessible for session lookup and CoDi attempt issuance.
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="GET",
+                path=f"/checkout/session/{draft_token}",
+                path_params={"order_token": draft_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 200
+    )
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="POST",
+                path=f"/checkout/session/{draft_token}/issue",
+                body=json.dumps({"channel_override": "QR"}),
+                path_params={"order_token": draft_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 201
+    )
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="GET",
+                path=f"/checkout/session/{order_token}",
+                path_params={"order_token": order_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 200
+    )
+
+
+def test_duplicate_tokenless_webhooks_preserve_original_random_order_token(
+    repo: DynamoRepository,
+    settings: Settings,
+    synthetic_secrets: dict[str, str],
+) -> None:
+    deps = _make_deps(repo=repo, settings=settings, synthetic_secrets=synthetic_secrets)
+    secret = synthetic_secrets["shopify_webhook_secret"]
+    shop_domain = "tienda.myshopify.com"
+
+    # Duplicate orders/create with a different webhook ID returns the original stored token.
+    order_raw = json.dumps(
+        {
+            "id": 5559001,
+            "name": "#5559001",
+            "currency": "MXN",
+            "financial_status": "pending",
+            "total_price": "275.00",
+        }
+    ).encode("utf-8")
+    first_order = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/orders-create",
+            body=order_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(order_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "orders/create",
+                "x-shopify-webhook-id": "wh_dup_order_1",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert first_order["statusCode"] == 200
+    first_order_body = json.loads(first_order["body"])
+    assert first_order_body["status"] == "created"
+    original_order_token = first_order_body["order_token"]
+
+    second_order = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/orders-create",
+            body=order_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(order_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "orders/create",
+                "x-shopify-webhook-id": "wh_dup_order_2",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert second_order["statusCode"] == 200
+    second_order_body = json.loads(second_order["body"])
+    assert second_order_body["status"] == "duplicate_order"
+    assert second_order_body["order_token"] == original_order_token
+
+    stored_order = repo.get_order(shop_domain, "5559001")
+    assert stored_order is not None
+    assert stored_order.order_token == original_order_token
+
+    # Duplicate draft_orders/create with a different webhook ID returns the original stored token.
+    draft_raw = json.dumps(
+        {
+            "id": 987659001,
+            "name": "#D987659001",
+            "currency": "MXN",
+            "total_price": "425.00",
+        }
+    ).encode("utf-8")
+    first_draft = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/draft-orders-create",
+            body=draft_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(draft_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "draft_orders/create",
+                "x-shopify-webhook-id": "wh_dup_draft_1",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert first_draft["statusCode"] == 200
+    first_draft_body = json.loads(first_draft["body"])
+    assert first_draft_body["status"] == "created"
+    original_draft_token = first_draft_body["order_token"]
+
+    second_draft = orders_create_handler(
+        _apigw_event(
+            method="POST",
+            path="/webhooks/shopify/draft-orders-create",
+            body=draft_raw,
+            headers={
+                "x-shopify-hmac-sha256": sign_shopify_hmac(draft_raw, secret),
+                "x-shopify-shop-domain": shop_domain,
+                "x-shopify-topic": "draft_orders/create",
+                "x-shopify-webhook-id": "wh_dup_draft_2",
+            },
+        ),
+        None,
+        deps=deps,
+    )
+    assert second_draft["statusCode"] == 200
+    second_draft_body = json.loads(second_draft["body"])
+    assert second_draft_body["status"] == "duplicate_order"
+    assert second_draft_body["order_token"] == original_draft_token
+
+    stored_draft = repo.get_order(shop_domain, "draft_987659001")
+    assert stored_draft is not None
+    assert stored_draft.order_token == original_draft_token
+    assert (
+        checkout_session_handler(
+            _apigw_event(
+                method="GET",
+                path=f"/checkout/session/{original_draft_token}",
+                path_params={"order_token": original_draft_token},
+            ),
+            None,
+            deps=deps,
+        )["statusCode"]
+        == 200
+    )
+
